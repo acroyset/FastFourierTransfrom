@@ -1,5 +1,86 @@
 #include <iostream>
 #include <complex>
+#include <thread>
+
+class ThreadPool {
+    std::vector<std::thread> workers;
+    std::vector<std::function<void()>> tasks;
+    std::mutex queue_mutex;
+    std::condition_variable cv;
+    std::condition_variable finished_cv;
+    bool stop = false;
+    size_t active_tasks = 0;  // Tracks how many tasks are currently running
+    std::atomic<size_t> total_enqueued{0};
+    std::atomic<size_t> total_completed{0};
+
+public:
+    explicit ThreadPool(const size_t threads) {
+        for (size_t i = 0; i < threads; ++i) {
+            workers.emplace_back([this] {
+                while (true) {
+                    std::function<void()> task;
+                    {
+                        std::unique_lock<std::mutex> lock(this->queue_mutex);
+                        this->cv.wait(lock, [this] {
+                            return this->stop || !this->tasks.empty();
+                        });
+
+                        if (this->stop && this->tasks.empty())
+                            return;
+
+                        task = std::move(this->tasks.back());
+                        this->tasks.pop_back();
+                        ++active_tasks;
+                    }
+
+                    task();
+
+                    {
+                        std::unique_lock<std::mutex> lock(this->queue_mutex);
+                        --active_tasks;
+                        ++total_completed;
+                        if (tasks.empty() && active_tasks == 0) {
+                            finished_cv.notify_all();
+                        }
+                    }
+                }
+            });
+        }
+    }
+
+    ~ThreadPool() {
+        {
+            std::unique_lock<std::mutex> lock(queue_mutex);
+            stop = true;
+        }
+        cv.notify_all();
+        for (auto &worker : workers)
+            worker.join();
+    }
+
+    void enqueue(std::function<void()> task) {
+        {
+            std::unique_lock<std::mutex> lock(queue_mutex);
+            tasks.push_back(std::move(task));
+            ++total_enqueued;
+        }
+        cv.notify_one();
+    }
+
+    // Wait for all tasks to finish
+    void wait_for_tasks() {
+        std::unique_lock<std::mutex> lock(queue_mutex);
+        finished_cv.wait(lock, [this] {
+            return tasks.empty() && active_tasks == 0;
+        });
+    }
+
+    size_t tasks_left() {
+        std::unique_lock<std::mutex> lock(queue_mutex);
+        return total_enqueued - total_completed;
+    }
+
+};
 
 std::vector<std::complex<double>> FFT(const std::vector<std::complex<double>>& P) {
   int n = int(P.size());
@@ -60,19 +141,56 @@ std::vector<std::complex<double>> IFFT(const std::vector<std::complex<double>>& 
   return y;
 }
 
-std::vector<std::complex<double>> DFT(const std::vector<std::complex<double>>& P) {
-    int samples = int(P.size());
-    std::vector<std::complex<double>> out(samples);
-    for (int testFreq = 0; testFreq < int(samples)/2+1; testFreq++) {
-        std::complex<double> sum;
+std::complex<double> testFrequency(const std::vector<std::complex<double>>& P, const int freq) {
+    std::complex<double> sum;
+    const int samples = int(P.size());
+    double baseAngle = 2 * M_PI * freq / samples;
 
-        for (int i = 0; i < samples; i++) {
-            std::complex<double> p = P[i];
-            std::complex wave(cos(i*2*M_PI*testFreq/samples), sin(i*2*M_PI*testFreq/samples));
-            sum += p*wave;
+    std::complex<double> p;
+    double real, imag, c, s;
+    for (int i = 0; i < samples; i++) {
+        p = P[i];
+        real = p.real();
+        imag = p.imag();
+        if (real != 0) {
+            c = cos(i * baseAngle);
+            sum += std::complex<double>(real*c, 0);
         }
-        out[testFreq] = sum;
+        if (imag != 0) {
+            s = sin(i * baseAngle);
+            sum += std::complex<double>(0, imag*s);
+        }
     }
+    return sum;
+}
+
+std::vector<std::complex<double>> DFT(const std::vector<std::complex<double>>& P) {
+    std::vector<std::thread> threads;
+    int numThreads = int(std::thread::hardware_concurrency());
+    ThreadPool pool(numThreads);
+
+    int samples = int(P.size());
+    int stepSize = 100;
+
+    std::vector<std::complex<double>> out(samples);
+    for (int testFreq = 0; testFreq <= samples/2; testFreq+=stepSize) {
+        int min = testFreq;
+        int max = testFreq + stepSize;
+        if (max > samples/2) max = samples/2;
+
+        pool.enqueue([&out, min, max, P]() {
+            for (int i = min; i < max; i++) {
+                out[i] = testFrequency(P, i);
+            }
+        }
+        );
+    }
+
+    while (pool.tasks_left() > 0) {
+        std::cout << pool.tasks_left() << std::endl;
+        std::this_thread::sleep_for(std::chrono::milliseconds(100));
+    }
+
     return out;
 }
 
@@ -162,7 +280,7 @@ int main() {
     std::cout << std::endl;
 
     std::chrono::time_point<std::chrono::system_clock> start = std::chrono::system_clock::now();
-    std::vector<std::complex<double>> aF = FFT(a);
+    std::vector<std::complex<double>> aF = DFT(a);
     std::chrono::time_point<std::chrono::system_clock> end = std::chrono::system_clock::now();
     auto diff = std::chrono::duration_cast<std::chrono::milliseconds>(end - start);
     std::cout << diff.count() << std::endl;
