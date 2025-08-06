@@ -1,6 +1,69 @@
 #include <iostream>
 #include <complex>
 #include <thread>
+#include <fstream>
+
+#define DR_WAV_IMPLEMENTATION
+#include "dr_wav.h"
+
+void readWav(const char* filename, std::vector<float>& data, int& totalSamples, unsigned int& sampleRate, unsigned int& channels) {
+    drwav_uint64 frameCount;
+
+    // Read 16-bit signed PCM samples
+    drwav_int16* raw = drwav_open_file_and_read_pcm_frames_s16(
+        filename,
+        &channels,
+        &sampleRate,
+        &frameCount,
+        NULL);
+
+    if (!raw) {
+        std::cerr << "Failed to read WAV file: " << filename << std::endl;
+        totalSamples = 0;
+        return;
+    }
+
+    // Total number of samples = frames × channels
+    totalSamples = static_cast<int>(frameCount * channels);
+    data.resize(totalSamples);
+
+    // Convert from int16 to float [-1.0, 1.0]
+    for (int i = 0; i < totalSamples; ++i) {
+        data[i] = raw[i] / 32768.0f;
+    }
+
+    // Clean up raw memory
+    drwav_free(raw, NULL);
+
+    // Optional: Debug info
+    std::cout << "Loaded " << frameCount << " frames, "
+              << channels << " channels, "
+              << sampleRate << " Hz, "
+              << totalSamples << " samples." << std::endl;
+}
+
+void writeWav(const char* filename, const std::vector<float>& data, const unsigned int channels, const unsigned int sampleRate) {
+    drwav_data_format format;
+    format.container = drwav_container_riff;
+    format.format = DR_WAVE_FORMAT_IEEE_FLOAT;
+    format.channels = channels;
+    format.sampleRate = sampleRate;
+    format.bitsPerSample = 32;
+
+    drwav wav;
+    if (!drwav_init_file_write(&wav, filename, &format, nullptr)) {
+        std::cerr << "Failed to open WAV for writing\n";
+    }
+
+    // Write your float PCM samples:
+    drwav_write_pcm_frames(&wav, data.size() / channels, data.data());
+    drwav_uninit(&wav);
+
+    std::cout << "Saved "
+              << channels << " channels, "
+              << sampleRate << " Hz, "
+              << data.size() << " samples." << std::endl;
+}
 
 class ThreadPool {
     std::vector<std::thread> workers;
@@ -187,25 +250,48 @@ std::vector<std::complex<double>> DFT(const std::vector<std::complex<double>>& P
     }
 
     while (pool.tasks_left() > 0) {
-        std::cout << pool.tasks_left() << std::endl;
+        std::cout << "\r" << pool.tasks_left() << std::flush;
         std::this_thread::sleep_for(std::chrono::milliseconds(100));
     }
 
     return out;
 }
 
-std::vector<double> signal(std::vector<std::vector<float>> sig, int samples, float time) {
-    std::vector<double> out;
-    for (int i = 0; i < samples; i++) {
-        double t = double(i)/double(samples)*time;
-        double v = 0;
-        for (int j = 0; j < sig.size(); j++) {
-            double cosV = sig[j][0]*cos(j*2*M_PI*t);
-            double sinV = sig[j][1]*sin(j*2*M_PI*t);
-            v += cosV+sinV;
-        }
-        out.push_back(v);
+double createSample(const std::vector<std::vector<float>> &sig, double t) {
+    double v = 0;
+    for (auto & j : sig) {
+        double cosV = j[1]*cos(j[0]*2*M_PI*t);
+        double sinV = j[3]*sin(j[2]*2*M_PI*t);
+        v += cosV+sinV;
     }
+    return v;
+}
+
+std::vector<double> signal(const std::vector<std::vector<float>>& sig, int samples, float time) {
+    std::vector<double> out(samples);
+    int numThreads = int(std::thread::hardware_concurrency());
+    ThreadPool pool(numThreads);
+    int stepSize = 100;
+
+    for (int i = 0; i < samples; i+=stepSize) {
+        int min = i;
+        int max = i + stepSize;
+        if (max >= samples) max = samples-1;
+
+        pool.enqueue([&out, min, max, sig, time, samples]() {
+            for (int j = min; j < max; j++) {
+                const double t = double(j)/double(samples)*time;
+                out[j] = createSample(sig, t);
+            }
+        }
+        );
+    }
+
+    while (pool.tasks_left() > 0) {
+        std::cout << "\r" << pool.tasks_left() << std::flush;
+        std::this_thread::sleep_for(std::chrono::milliseconds(100));
+    }
+
     return out;
 }
 
@@ -254,8 +340,8 @@ void printL(const std::string& str) {
         if (line == prevLine) {
             sameLine ++;
         } else {
-            if (sameLine == 0) {
-                std::cout << prevLine << std::endl;
+            if (sameLine <= 4) {
+                for (int i = 0; i <= sameLine; i++) std::cout << prevLine << std::endl;
             } else {
                 std::cout << "-" << sameLine+1 << "-  " << prevLine << std::endl;
             }
@@ -264,18 +350,27 @@ void printL(const std::string& str) {
         }
         ptr ++;
     }
-    if (sameLine == 0) {
-        std::cout << prevLine << std::endl;
+    if (sameLine <= 4) {
+        for (int i = 0; i <= sameLine; i++) std::cout << prevLine << std::endl;
     } else {
         std::cout << "-" << sameLine+1 << "-  " << prevLine << std::endl;
     }
 }
 
-int main() {
-    int samples = 65536;
-    std::vector<std::vector<float>> sigA = {{3,0}, {1,9},{0, 0}, {6, 2}, {4,0}, {0, 2}, {4, 4}};
-    std::vector<double> sig = signal(sigA, samples, 1);
-    std::vector<std::complex<double>> a = realToComplex(sig, false);
+void extractSignal(const char* inFilename, const char* outFilename) {
+    std::vector<float> sigF;
+    int samples;
+    unsigned int sampleRate, channels;
+    readWav(inFilename, sigF, samples, sampleRate, channels);
+    float time = float(samples)/float(sampleRate)/float(channels);
+    samples /= int(channels);
+    std::cout << "Time: " << time << std::endl;
+
+    std::vector<double> sigD;
+    sigD.reserve(sigF.size());
+    for (int i = 0; i < sigF.size(); i+=int(channels)) sigD.push_back(sigF[i]);
+
+    std::vector<std::complex<double>> a = realToComplex(sigD, false);
     std::cout << a.size() << std::endl;
     std::cout << std::endl;
 
@@ -286,18 +381,51 @@ int main() {
     std::cout << diff.count() << std::endl;
 
 
+    std::ofstream output(outFilename);
     std::string print;
     double eps = 1e-6;
     auto scaler = std::complex<double>(1/float(samples));
     for (int i = 0; i < samples/2+1; i++) {
         bool isDouble = i != 0 and i != samples/2;
         std::complex<double> c = aF[i]*scaler*std::complex<double>(int(isDouble)+1);
-        //c = aF[i];
 
         if (std::abs(c.real()) < eps) c.real(0);
         if (std::abs(c.imag()) < eps) c.imag(0);
 
-        print += "(" + std::to_string(c.real()) + "," + std::to_string(c.imag()) + ")\n";
+        if (c.real() > 0 or c.imag() < 0) {
+            output << "(" << std::to_string(float(i)/time) + ", " << std::to_string(c.real()) << ")" << std::endl;
+        }
     }
-    printL(print);
+    output.close();
+}
+
+void loadSignal(const char* inFilename, const char* outFilename, int samples, int sampleRate) {
+    std::ifstream input(inFilename);
+    float time = float(samples)/float(sampleRate);
+    std::vector<std::vector<float>> sig;
+    std::string line;
+    while (std::getline(input, line)) {
+        line = line.substr(1, line.size()-2);
+
+        float freq, amp;
+
+        std::stringstream ss(line);
+        char comma;
+        ss >> freq >> comma >> amp;
+
+        sig.push_back({freq, amp, 0, 0});
+    }
+    input.close();
+
+    std::vector<double> sigD = signal(sig, samples, time);
+    std::vector<float> sigF;
+    sigF.reserve(sigD.size());
+    for (double i : sigD) sigF.emplace_back(i);
+
+    writeWav(outFilename, sigF, 1, sampleRate);
+}
+
+int main() {
+    extractSignal("birdChirp.wav", "signal.txt");
+    loadSignal("signal.txt", "birdChirpRecreated.wav", 155648, 44100);
 }
